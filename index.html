@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>100 Jumps Battle</title>
+<style>
+*{margin:0;box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:#EDF2F8;color:#23304D;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{display:block;width:100vw;height:100vh}
+.leaderboard{margin-top:18px;background:#fff;border-radius:10px;padding:12px 18px;min-width:220px;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.leaderboard h3{font-size:.85rem;color:#9AA8BD;margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}
+.leaderboard .row{display:flex;justify-content:space-between;font-size:.95rem;padding:2px 0}
+.leaderboard .row .name{color:#23304D;font-weight:600}
+.leaderboard .row .wins{color:#6366f1;font-weight:700}
+.leaderboard .empty{color:#b0b8c8;font-size:.85rem}
+#result{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:rgba(237,242,248,.95);z-index:10}
+#result h2{font-size:2.2rem;margin-bottom:8px;color:#6366f1}
+#result p{color:#23304D;margin:4px 0;font-size:1.05rem}
+#result button{margin-top:16px;padding:10px 36px;font-size:1.1rem;border:none;border-radius:8px;background:#6366f1;color:#fff;cursor:pointer;font-weight:700}
+#name-screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#EDF2F8;z-index:20}
+#name-screen h1{font-size:2rem;color:#6366f1;margin-bottom:1.5rem}
+#name-screen input{padding:12px 20px;font-size:1.2rem;border:2px solid #c7d2e0;border-radius:8px;text-align:center;width:260px;outline:none;font-family:inherit}
+#name-screen input:focus{border-color:#6366f1}
+#name-screen button{margin-top:1rem;padding:12px 40px;font-size:1.1rem;border:none;border-radius:8px;background:#6366f1;color:#fff;cursor:pointer;font-weight:700}
+</style>
+</head>
+<body>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<div id="name-screen">
+  <h1>100 Jumps Battle</h1>
+  <input id="name-input" type="text" placeholder="Enter your name" maxlength="20" autofocus>
+  <button id="play-btn">Play</button>
+</div>
+<canvas id="game" style="display:none"></canvas>
+<div id="result">
+  <h2 id="res-title"></h2>
+  <p id="res-detail"></p>
+  <div id="leaderboard" class="leaderboard">
+    <h3>Leaderboard</h3>
+    <div id="lb-rows"></div>
+  </div>
+  <button id="rematch-btn">Play Again</button>
+</div>
+<script>
+// ── Seeded PRNG ──
+function mulberry32(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function hashStr(s){let h=0;for(let i=0;i<s.length;i++)h=((h<<5)-h+s.charCodeAt(i))|0;return h}
+
+// ── Design constants ──
+const TOTAL_PLATFORMS=100;
+const DESIGN_H=600;
+const GRAVITY=1600;
+const JUMP_VX_MIN=280;
+const JUMP_VX_MAX=620;
+const JUMP_VY_MIN=380;
+const JUMP_VY_MAX=580;
+const AIR_STEER=300;
+const CHARGE_TIME=1.0;
+const MIN_POWER=0.15;
+const CHAR_SIZE=24;
+const PLAT_H=10;
+const DESIGN_MIN_W=500;
+const PERFECT_ZONE=0.18;
+const PERFECT_BUFF_DURATION=30000;
+const NARROW_FACTOR=0.75; // platforms are 25% narrower by default
+const EXPAND_DURATION=30000; // expand to full width for 30s on landing
+const CROWD_WARN_TIME=5000; // 5 seconds of warning when 2+ players
+const CROWD_GONE_TIME=5000; // disappears for 5 seconds
+const SYNC_INTERVAL=50;
+const ROOM_SEED=hashStr('100jumpsbattle');
+
+// ── Difficulty tiers (for 100 platforms) ──
+const TIERS=[
+  {from:1,to:15,   gapMin:80, gapMax:110, wMin:100,wMax:130},
+  {from:16,to:30,  gapMin:100,gapMax:140, wMin:85, wMax:115},
+  {from:31,to:50,  gapMin:110,gapMax:160, wMin:70, wMax:100},
+  {from:51,to:70,  gapMin:120,gapMax:180, wMin:60, wMax:90},
+  {from:71,to:85,  gapMin:130,gapMax:200, wMin:50, wMax:80},
+  {from:86,to:100, gapMin:140,gapMax:220, wMin:45, wMax:70},
+];
+
+function getTier(n){for(const t of TIERS)if(n>=t.from&&n<=t.to)return t;return TIERS[TIERS.length-1]}
+function lerp(a,b,t){return a+(b-a)*t}
+
+// ── Generate deterministic platforms ──
+function generatePlatforms(){
+  const rng=mulberry32(ROOM_SEED);
+  const platforms=[];
+  const startX=80;
+  const startY=DESIGN_H*0.75;
+  const startW=130;
+  platforms.push({x:startX,y:startY,w:startW,fullW:startW,id:0,perfectUntil:0,perfectBy:null,expandUntil:0,crowdStart:0,goneUntil:0,playersOn:[]});
+
+  let prevRightEdge=startX+startW;
+  let prevY=startY;
+  const Y_MIN=DESIGN_H*0.15;
+  const Y_MAX=DESIGN_H*0.85;
+  const MAX_RISE=90;
+  const MAX_DROP=120;
+  for(let i=1;i<=TOTAL_PLATFORMS;i++){
+    const tier=getTier(i);
+    const gap=lerp(tier.gapMin,tier.gapMax,rng());
+    const fullW=lerp(tier.wMin,tier.wMax,rng());
+    const nx=prevRightEdge+gap;
+    const dy=lerp(-MAX_RISE,MAX_DROP,rng());
+    const ny=Math.max(Y_MIN,Math.min(Y_MAX,prevY+dy));
+    platforms.push({x:nx,y:ny,w:fullW*NARROW_FACTOR,fullW:fullW,id:i,perfectUntil:0,perfectBy:null,expandUntil:0,crowdStart:0,goneUntil:0,playersOn:[]});
+    prevRightEdge=nx+fullW; // use full width for gap calculation so jumps are reachable
+    prevY=ny;
+  }
+  return platforms;
+}
+
+// ── Leaderboard (localStorage) ──
+const LB_KEY='100jumpsbattle_leaderboard';
+function loadLeaderboard(){
+  try{return JSON.parse(localStorage.getItem(LB_KEY)||'{}');}catch(e){return {};}
+}
+function saveLeaderboard(lb){
+  try{localStorage.setItem(LB_KEY,JSON.stringify(lb));}catch(e){}
+}
+function recordWin(name){
+  const lb=loadLeaderboard();
+  lb[name]=(lb[name]||0)+1;
+  saveLeaderboard(lb);
+}
+function renderLeaderboard(){
+  const lb=loadLeaderboard();
+  const el=document.getElementById('lb-rows');
+  const entries=Object.entries(lb).sort((a,b)=>b[1]-a[1]).slice(0,5);
+  if(entries.length===0){
+    el.innerHTML='<div class="empty">No wins yet</div>';
+    return;
+  }
+  el.innerHTML=entries.map(([n,w])=>`<div class="row"><span class="name">${esc(n)}</span><span class="wins">${w} win${w>1?'s':''}</span></div>`).join('');
+}
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
+
+// ── State ──
+let canvas,ctx,W,H,S;
+let myName='',myId='';
+let platforms=[];
+let player=null;
+let camX=0,camY=0;
+let peers={};
+let bc=null;
+let gameActive=false,finished=false;
+let syncTimer=0;
+
+// Input
+let charging=false,chargeStart=0,power=0;
+let upHeld=false,downHeld=false;
+let touchSteerY=0;
+let gameState='idle';
+
+// Floating texts
+let floats=[];
+
+const COLORS=['#6366f1','#ec4899','#10b981','#f59e0b','#ef4444','#06b6d4','#8b5cf6','#f97316'];
+function myColor(){return COLORS[Math.abs(hashStr(myId))%COLORS.length]}
+
+// ── Resize lock & frame timing (must be before auto-start) ──
+let _resizeLocked=false;
+let last=performance.now();
+
+// ── Networking vars (must be before auto-start) ──
+const HOST_PEER_ID='100jumpsbattle-host';
+let peer=null;
+let rtcConns=[];
+let isHost=false;
+
+// ── Name entry + start ──
+const $=id=>document.getElementById(id);
+$('rematch-btn').onclick=()=>{$('result').style.display='none';resetGame()};
+
+const ADJECTIVES=['Swift','Bold','Tiny','Brave','Quick','Lucky','Sly','Cool'];
+const NOUNS=['Fox','Cat','Bear','Owl','Wolf','Hawk','Frog','Pup'];
+function randomName(){
+  const a=ADJECTIVES[Math.floor(Math.random()*ADJECTIVES.length)];
+  const n=NOUNS[Math.floor(Math.random()*NOUNS.length)];
+  return a+n+Math.floor(Math.random()*100);
+}
+
+function startGame(){
+  myName=$('name-input').value.trim()||randomName();
+  myId=myName+'_'+Math.random().toString(36).slice(2,8);
+  $('name-screen').style.display='none';
+  $('game').style.display='block';
+  connectMultiplayer();
+  initGame();
+  _resizeLocked=true;
+}
+
+$('play-btn').onclick=startGame;
+$('name-input').onkeydown=e=>{if(e.key==='Enter')startGame()};
+
+// ── Networking: WebRTC via PeerJS + BroadcastChannel fallback ──
+// PeerJS uses a free cloud signaling server; actual data flows peer-to-peer
+// via WebRTC DataChannel. BroadcastChannel handles same-browser tabs.
+
+function connectMultiplayer(){
+  // BroadcastChannel for same-browser tab sync
+  if(bc){try{bc.close()}catch(e){}}
+  bc=new BroadcastChannel('100jumpsbattle');
+  bc.onmessage=e=>handleMessage(e.data);
+
+  // WebRTC via PeerJS for cross-device
+  tryHost();
+}
+
+function tryHost(){
+  if(typeof Peer==='undefined'){console.warn('PeerJS not loaded, multiplayer disabled');return;}
+  peer=new Peer(HOST_PEER_ID);
+  peer.on('open',()=>{
+    isHost=true;
+    console.log('WebRTC: hosting');
+  });
+  peer.on('connection',conn=>setupRTC(conn));
+  peer.on('error',err=>{
+    if(err.type==='unavailable-id'){
+      // Host exists, join as client
+      peer.destroy();
+      joinHost();
+    }
+  });
+}
+
+function joinHost(){
+  if(typeof Peer==='undefined')return;
+  peer=new Peer();
+  peer.on('open',()=>{
+    const conn=peer.connect(HOST_PEER_ID,{reliable:true});
+    setupRTC(conn);
+  });
+  peer.on('error',err=>{
+    if(err.type==='peer-unavailable'){
+      // Host went away, try to become host
+      peer.destroy();
+      setTimeout(tryHost,1500);
+    }
+  });
+}
+
+function setupRTC(conn){
+  conn.on('open',()=>{
+    rtcConns.push(conn);
+  });
+  conn.on('data',data=>{
+    handleMessage(data);
+    // Host relays to other peers
+    if(isHost){
+      for(const c of rtcConns){
+        if(c!==conn&&c.open){try{c.send(data)}catch(e){}}
+      }
+    }
+  });
+  conn.on('close',()=>{
+    rtcConns=rtcConns.filter(c=>c!==conn);
+    // Client lost host — try to become new host
+    if(!isHost&&rtcConns.length===0){
+      peer.destroy();
+      setTimeout(tryHost,1500);
+    }
+  });
+}
+
+function handleMessage(msg){
+  if(!msg||msg.id===myId)return;
+  if(msg.type==='pos'){
+    peers[msg.id]={name:msg.name,x:msg.x,y:msg.y,color:msg.color,lastSeen:Date.now(),platIdx:msg.platIdx,state:msg.state};
+  }else if(msg.type==='perfect'){
+    const p=platforms[msg.platId];
+    if(p){p.perfectUntil=Date.now()+PERFECT_BUFF_DURATION;p.perfectBy=msg.name;}
+  }else if(msg.type==='expand'){
+    const p=platforms[msg.platId];
+    if(p&&p.expandUntil<Date.now()){
+      p.expandUntil=Date.now()+EXPAND_DURATION;
+    }
+  }else if(msg.type==='finish'){
+    peers[msg.id]={...peers[msg.id],name:msg.name,finished:true};
+  }else if(msg.type==='leave'){
+    delete peers[msg.id];
+  }
+}
+
+function broadcast(msg){
+  // BroadcastChannel (same browser)
+  if(bc){try{bc.postMessage(msg)}catch(e){}}
+  // WebRTC DataChannel (cross-device)
+  for(const conn of rtcConns){
+    if(conn.open){try{conn.send(msg)}catch(e){}}
+  }
+}
+
+// ── Init ──
+function initGame(){
+  canvas=$('game');
+  ctx=canvas.getContext('2d');
+  resize();
+  window.addEventListener('resize',resize);
+
+  // Keyboard
+  window.addEventListener('keydown',e=>{
+    if((e.code==='Space'||e.code==='ArrowRight')&&!e.repeat){
+      if(!gameActive||gameState==='jumping')return;
+      charging=true;chargeStart=performance.now();power=0;
+      gameState='charging';
+    }
+    if(e.code==='ArrowUp'||e.code==='KeyW')upHeld=true;
+    if(e.code==='ArrowDown'||e.code==='KeyS')downHeld=true;
+  });
+  window.addEventListener('keyup',e=>{
+    if(e.code==='Space'||e.code==='ArrowRight'){
+      if(!charging||gameState!=='charging')return;
+      charging=false;doJump();
+    }
+    if(e.code==='ArrowUp'||e.code==='KeyW')upHeld=false;
+    if(e.code==='ArrowDown'||e.code==='KeyS')downHeld=false;
+  });
+
+  // Touch
+  canvas.addEventListener('touchstart',e=>{
+    e.preventDefault();
+    const ty=e.touches[0].clientY;
+    touchSteerY=ty<H*0.35?-1:ty>H*0.65?1:0;
+    if(!gameActive||gameState==='jumping')return;
+    charging=true;chargeStart=performance.now();power=0;
+    gameState='charging';
+  },{passive:false});
+  canvas.addEventListener('touchmove',e=>{
+    e.preventDefault();
+    const ty=e.touches[0].clientY;
+    touchSteerY=ty<H*0.35?-1:ty>H*0.65?1:0;
+  },{passive:false});
+  canvas.addEventListener('touchend',e=>{
+    e.preventDefault();touchSteerY=0;
+    if(!charging||gameState!=='charging')return;
+    charging=false;doJump();
+  },{passive:false});
+
+  // Mouse
+  canvas.addEventListener('mousedown',e=>{
+    e.preventDefault();
+    if(!gameActive||gameState==='jumping')return;
+    charging=true;chargeStart=performance.now();power=0;
+    gameState='charging';
+  });
+  canvas.addEventListener('mouseup',()=>{
+    if(!charging||gameState!=='charging')return;
+    charging=false;doJump();
+  });
+
+  // Notify others on page unload
+  window.addEventListener('beforeunload',()=>{broadcast({type:'leave',id:myId})});
+
+  resetGame();
+  last=performance.now();
+  requestAnimationFrame(loop);
+}
+
+function resize(){
+  // On mobile, address bar show/hide causes frequent height changes that create
+  // vertical oscillation. Lock dimensions after first resize during gameplay.
+  if(_resizeLocked)return;
+  canvas.width=window.innerWidth;
+  canvas.height=window.innerHeight;
+  W=canvas.width;H=canvas.height;
+  S=Math.min(H/DESIGN_H,W/DESIGN_MIN_W);
+}
+// Only unlock on orientation change (significant dimension swap)
+window.addEventListener('orientationchange',()=>{_resizeLocked=false;setTimeout(resize,200)});
+
+function resetGame(){
+  platforms=generatePlatforms();
+  const ground=platforms[0];
+  player={
+    x:ground.x+ground.w/2,
+    y:ground.y,
+    vx:0,vy:0,
+    platIdx:0,
+    onPlatform:true,
+    perfectStreak:0,
+    lives:0,
+    smile:0,
+    squashX:1,squashY:1,
+  };
+  const viewW=W/S;
+  const viewH=H/S;
+  camX=player.x-viewW*0.25;
+  camY=player.y-viewH*0.55;
+  gameState='idle';
+  gameActive=true;
+  finished=false;
+  charging=false;
+  floats=[];
+}
+
+// ── Jump ──
+function doJump(){
+  if(!player||!player.onPlatform)return;
+  power=Math.max(MIN_POWER,power);
+
+  player.vx=JUMP_VX_MIN+power*(JUMP_VX_MAX-JUMP_VX_MIN);
+  player.vy=-(JUMP_VY_MIN+power*(JUMP_VY_MAX-JUMP_VY_MIN));
+  player.onPlatform=false;
+  player.squashX=1.16;player.squashY=0.84;
+  gameState='jumping';
+}
+
+// ── Platform width (accounts for expand state) ──
+function platCurrentW(plat){
+  if(plat.expandUntil>Date.now())return plat.fullW;
+  return plat.fullW*NARROW_FACTOR;
+}
+
+// ── Update crowding state for platforms ──
+function updateCrowding(){
+  const now=Date.now();
+  for(const plat of platforms){
+    plat.playersOn=[];
+    if(plat.goneUntil>now)continue;
+  }
+
+  // Local player
+  if(player&&player.onPlatform&&gameActive){
+    const plat=platforms[player.platIdx];
+    if(plat)plat.playersOn.push(myId);
+  }
+
+  // Peers
+  for(const pid in peers){
+    const p=peers[pid];
+    if(now-p.lastSeen>3000)continue;
+    if(p.state==='idle'||p.state==='charging'||p.state==='landed'){
+      const plat=platforms[p.platIdx];
+      if(plat)plat.playersOn.push(pid);
+    }
+  }
+
+  for(const plat of platforms){
+    if(plat.goneUntil>now)continue;
+
+    if(plat.playersOn.length>=2){
+      if(plat.crowdStart===0)plat.crowdStart=now;
+      if(now-plat.crowdStart>=CROWD_WARN_TIME){
+        plat.goneUntil=now+CROWD_GONE_TIME;
+        plat.crowdStart=0;
+        if(player&&player.onPlatform&&player.platIdx===plat.id){
+          player.onPlatform=false;
+          player.vy=50;
+          gameState='jumping';
+        }
+      }
+    }else{
+      plat.crowdStart=0;
+    }
+  }
+}
+
+// ── Update ──
+function update(dt){
+  if(!gameActive||!player)return;
+
+  if(charging&&gameState==='charging'){
+    power=Math.min(1,(performance.now()-chargeStart)/1000/CHARGE_TIME);
+    player.squashX=1+0.3*power;
+    player.squashY=1-0.3*power;
+  }
+
+  if(gameState==='jumping'){
+    player.vy+=GRAVITY*dt;
+
+    let vDir=0;
+    if(upHeld||touchSteerY<0)vDir=-1;
+    else if(downHeld||touchSteerY>0)vDir=1;
+    if(vDir!==0)player.vy+=vDir*AIR_STEER*dt;
+
+    const prevY=player.y;
+    player.x+=player.vx*dt;
+    player.y+=player.vy*dt;
+
+    if(player.vy<0){player.squashX=0.85;player.squashY=1.15}
+    else{player.squashX=1.1;player.squashY=0.9}
+
+    if(player.vy>0){
+      let landed=false;
+      const now=Date.now();
+
+      const nextIdx=player.platIdx+1;
+      for(let off=0;off<3&&!landed;off++){
+        const ci=nextIdx+off;
+        if(ci>=platforms.length)break;
+        const plat=platforms[ci];
+        if(plat.goneUntil>now)continue;
+        const pw=platCurrentW(plat);
+        if(prevY<=plat.y&&player.y>=plat.y){
+          if(player.x+CHAR_SIZE/2>plat.x&&player.x-CHAR_SIZE/2<plat.x+pw){
+            land(plat,ci);
+            landed=true;
+          }
+        }
+      }
+
+      if(!landed){
+        const curr=platforms[player.platIdx];
+        if(curr.goneUntil<=now){
+          const pw=platCurrentW(curr);
+          if(prevY<=curr.y&&player.y>=curr.y){
+            if(player.x+CHAR_SIZE/2>curr.x&&player.x-CHAR_SIZE/2<curr.x+pw){
+              player.y=curr.y;
+              player.vx=0;player.vy=0;
+              player.onPlatform=true;
+              player.squashX=1.2;player.squashY=0.8;
+              gameState='idle';
+              landed=true;
+            }
+          }
+        }
+
+        if(!landed&&player.y>DESIGN_H+100){
+          missedJump();
+        }
+      }
+    }
+  }
+
+  const viewW=W/S;
+  const viewH=H/S;
+  const targetX=player.x-viewW*0.25;
+  const targetY=player.y-viewH*0.55;
+  camX+=(targetX-camX)*(1-Math.exp(-10*dt));
+  camY+=(targetY-camY)*(1-Math.exp(-8*dt));
+
+  if(player){
+    player.squashX+=(1-player.squashX)*0.12;
+    player.squashY+=(1-player.squashY)*0.12;
+  }
+
+  updateCrowding();
+
+  syncTimer+=dt*1000;
+  if(syncTimer>=SYNC_INTERVAL){
+    syncTimer=0;
+    broadcast({type:'pos',id:myId,name:myName,x:player.x,y:player.y,color:myColor(),platIdx:player.platIdx,state:gameState});
+  }
+}
+
+function land(plat,idx){
+  player.y=plat.y;
+  player.vx=0;player.vy=0;
+  player.onPlatform=true;
+  player.platIdx=idx;
+  player.squashX=1.3;player.squashY=0.7;
+
+  // Expand platform on landing
+  if(plat.expandUntil<Date.now()){
+    plat.expandUntil=Date.now()+EXPAND_DURATION;
+    broadcast({type:'expand',id:myId,platId:idx});
+  }
+
+  const pw=platCurrentW(plat);
+  const platCenter=plat.x+pw/2;
+  const dist=Math.abs(player.x-platCenter);
+  const hasBuff=plat.perfectUntil>Date.now();
+
+  if(dist<pw*PERFECT_ZONE||hasBuff){
+    if(!hasBuff){
+      plat.perfectUntil=Date.now()+PERFECT_BUFF_DURATION;
+      plat.perfectBy=myName;
+      broadcast({type:'perfect',id:myId,platId:idx,name:myName});
+    }
+    player.perfectStreak++;
+    player.smile=performance.now()+800;
+    if(player.perfectStreak%3===0&&player.lives<3){
+      player.lives++;
+      addFloat(player.x,player.y-30,'3 PERFECTS! +1 LIFE','#24C78B');
+    }else{
+      addFloat(player.x,player.y-30,'PERFECT!','#24C78B');
+    }
+  }else{
+    player.perfectStreak=0;
+  }
+
+  if(idx>=TOTAL_PLATFORMS){
+    finished=true;
+    gameActive=false;
+    recordWin(myName);
+    broadcast({type:'finish',id:myId,name:myName});
+    showResult();
+    return;
+  }
+
+  gameState='idle';
+  broadcast({type:'pos',id:myId,name:myName,x:player.x,y:player.y,color:myColor(),platIdx:player.platIdx,state:'landed'});
+}
+
+function missedJump(){
+  if(player.lives>0){
+    const plat=platforms[player.platIdx];
+    player.lives--;
+    addFloat(plat.x+plat.w/2,plat.y-30,'-1 LIFE','#FF5B78');
+    player.x=plat.x+plat.w/2;
+    player.y=plat.y;
+  }else{
+    const start=platforms[0];
+    player.platIdx=0;
+    player.perfectStreak=0;
+    addFloat(player.x,player.y-30,'BACK TO START!','#FF5B78');
+    player.x=start.x+start.w/2;
+    player.y=start.y;
+  }
+  player.vx=0;player.vy=0;
+  player.onPlatform=true;
+  player.squashX=1;player.squashY=1;
+  gameState='idle';
+}
+
+function addFloat(x,y,text,color){
+  floats.push({x,y,text,color,born:performance.now(),duration:1200});
+}
+
+function showResult(){
+  $('res-title').textContent='You reached 100 jumps!';
+  $('res-detail').textContent='Lives remaining: '+player.lives;
+  $('result').style.display='flex';
+  renderLeaderboard();
+}
+
+// ── Render ──
+function render(){
+  if(!ctx)return;
+
+  ctx.fillStyle='#EDF2F8';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.save();
+  ctx.scale(S,S);
+  ctx.translate(-camX,-camY);
+
+  const now=performance.now();
+  const nowMs=Date.now();
+  const viewW=W/S;
+  const viewLeft=camX-80;
+  const viewRight=camX+viewW+80;
+
+  // Draw platforms
+  for(const plat of platforms){
+    if(plat.x+plat.fullW<viewLeft||plat.x>viewRight)continue;
+
+    // Platform is gone (crowding)
+    if(plat.goneUntil>nowMs){
+      ctx.strokeStyle='rgba(154,168,189,0.2)';
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.roundRect(plat.x,plat.y,plat.fullW*NARROW_FACTOR,PLAT_H,4);
+      ctx.stroke();
+      continue;
+    }
+
+    const pw=platCurrentW(plat);
+    const hasBuff=plat.perfectUntil>nowMs;
+    const isCrowded=plat.crowdStart>0&&plat.playersOn.length>=2;
+
+    if(hasBuff&&!isCrowded){
+      ctx.shadowColor='#fbbf24';
+      ctx.shadowBlur=14;
+    }
+
+    let platColor='#9AA8BD';
+    if(isCrowded){
+      const t=Math.min(1,(nowMs-plat.crowdStart)/CROWD_WARN_TIME);
+      const r=Math.round(lerp(154,239,t));
+      const g=Math.round(lerp(168,68,t));
+      const b=Math.round(lerp(189,68,t));
+      platColor=`rgb(${r},${g},${b})`;
+    }else if(hasBuff){
+      platColor='#fbbf24';
+    }
+
+    ctx.fillStyle=platColor;
+    ctx.beginPath();
+    ctx.roundRect(plat.x,plat.y,pw,PLAT_H,4);
+    ctx.fill();
+    ctx.shadowBlur=0;
+
+    if(hasBuff&&plat.perfectBy){
+      ctx.fillStyle='rgba(251,191,36,0.8)';
+      ctx.font='8px system-ui';
+      ctx.textAlign='center';
+      ctx.fillText(plat.perfectBy,plat.x+pw/2,plat.y+24);
+    }
+  }
+
+  // Draw peers (ghosts)
+  for(const pid in peers){
+    const p=peers[pid];
+    if(nowMs-p.lastSeen>5000)continue;
+    ctx.globalAlpha=0.35;
+    drawCharacter(p.x,p.y,CHAR_SIZE,p.color||'#888',0,1,1);
+    ctx.globalAlpha=0.5;
+    ctx.fillStyle=p.color||'#888';
+    ctx.font='bold 9px system-ui';
+    ctx.textAlign='center';
+    const peerRemaining=TOTAL_PLATFORMS-(p.platIdx||0);
+    ctx.fillText(peerRemaining+' left',p.x,p.y-CHAR_SIZE-14);
+    ctx.fillText(p.name,p.x,p.y-CHAR_SIZE-4);
+    ctx.globalAlpha=1;
+  }
+
+  // Draw local player
+  if(player){
+    drawCharacter(player.x,player.y,CHAR_SIZE,myColor(),player.smile>now?1:0,player.squashX,player.squashY);
+
+    const remaining=TOTAL_PLATFORMS-player.platIdx;
+
+    ctx.fillStyle=myColor();
+    ctx.font='bold 11px system-ui';
+    ctx.textAlign='center';
+    ctx.fillText(remaining+' left',player.x,player.y-CHAR_SIZE-18);
+    ctx.font='bold 10px system-ui';
+    ctx.fillText(myName,player.x,player.y-CHAR_SIZE-6);
+
+    if(gameState==='charging'){
+      const barW=40;
+      const barH=5;
+      const bx=player.x-barW/2;
+      const by=player.y-CHAR_SIZE-34;
+      ctx.fillStyle='#d1d5db';
+      ctx.fillRect(bx,by,barW,barH);
+      ctx.fillStyle=power>0.8?'#ef4444':power>0.5?'#f59e0b':'#6366f1';
+      ctx.fillRect(bx,by,barW*power,barH);
+    }
+  }
+
+  // Floating texts
+  for(let i=floats.length-1;i>=0;i--){
+    const f=floats[i];
+    const age=now-f.born;
+    if(age>f.duration){floats.splice(i,1);continue}
+    const t=age/f.duration;
+    ctx.globalAlpha=1-t;
+    ctx.fillStyle=f.color;
+    ctx.font='bold 14px system-ui';
+    ctx.textAlign='center';
+    ctx.fillText(f.text,f.x,f.y-t*40);
+    ctx.globalAlpha=1;
+  }
+
+  ctx.restore();
+
+  // ── HUD ──
+  if(player&&gameActive){
+    const hs=Math.min(S,2.5);
+    const remaining=TOTAL_PLATFORMS-player.platIdx;
+
+    ctx.fillStyle='#23304D';
+    ctx.font='bold '+Math.round(28*hs)+'px system-ui';
+    ctx.textAlign='center';
+    ctx.fillText(remaining,W/2,Math.round(36*hs));
+
+    ctx.fillStyle='#9AA8BD';
+    ctx.font=Math.round(11*hs)+'px system-ui';
+    ctx.fillText('jumps remaining',W/2,Math.round(52*hs));
+
+    // Lives (top right)
+    ctx.textAlign='right';
+    ctx.fillStyle='#FF5B78';
+    ctx.font='bold '+Math.round(14*hs)+'px system-ui';
+    let hearts='';
+    for(let i=0;i<3;i++)hearts+=(i<player.lives?'\u2764':'\u2661')+' ';
+    ctx.fillText(hearts,W-16,Math.round(24*hs));
+    ctx.fillStyle='#9AA8BD';
+    ctx.font=Math.round(10*hs)+'px system-ui';
+    ctx.fillText('lives',W-16,Math.round(38*hs));
+
+    // Perfects (below lives)
+    ctx.fillStyle='#24C78B';
+    ctx.font='bold '+Math.round(14*hs)+'px system-ui';
+    const perfectsToNext=player.perfectStreak%3;
+    ctx.fillText(perfectsToNext+'/3',W-16,Math.round(58*hs));
+    ctx.fillStyle='#9AA8BD';
+    ctx.font=Math.round(10*hs)+'px system-ui';
+    ctx.fillText('perfects',W-16,Math.round(72*hs));
+
+    // Peer scores (top left)
+    ctx.textAlign='left';
+    let py=Math.round(28*hs);
+    for(const pid in peers){
+      const p=peers[pid];
+      if(nowMs-p.lastSeen>5000)continue;
+      ctx.fillStyle=p.color||'#888';
+      ctx.font=Math.round(10*hs)+'px system-ui';
+      ctx.fillText(p.name+': '+(TOTAL_PLATFORMS-(p.platIdx||0)),12,py);
+      py+=Math.round(14*hs);
+    }
+
+    // Connection indicator (bottom left)
+    const rtcActive=rtcConns.some(c=>c.open);
+    ctx.fillStyle=(bc||rtcActive)?'#10b981':'#ef4444';
+    ctx.beginPath();
+    ctx.arc(14,H-14,5,0,Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle='#9AA8BD';
+    ctx.font='10px system-ui';
+    ctx.textAlign='left';
+    const peerN=Object.keys(peers).filter(pid=>nowMs-peers[pid].lastSeen<5000).length;
+    const connLabel=peerN>0?(peerN+1)+' players':(rtcActive?'WebRTC':'local');
+    ctx.fillText(connLabel,24,H-10);
+  }
+
+  // Clean stale peers
+  for(const pid in peers){if(Date.now()-peers[pid].lastSeen>5000)delete peers[pid]}
+}
+
+function drawCharacter(cx,cy,size,color,smiling,sx,sy){
+  ctx.save();
+  ctx.translate(cx,cy);
+  ctx.scale(sx,sy);
+  const hs=size/2;
+
+  ctx.fillStyle=color;
+  ctx.beginPath();
+  ctx.roundRect(-hs,-size,size,size,4);
+  ctx.fill();
+
+  const eyeR=3.5;
+  const eyeY=-size*0.6;
+  const eyeSpacing=size*0.22;
+  ctx.fillStyle='#fff';
+  ctx.beginPath();ctx.arc(-eyeSpacing,eyeY,eyeR,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.arc(eyeSpacing,eyeY,eyeR,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#312e81';
+  const pr=1.8;
+  ctx.beginPath();ctx.arc(-eyeSpacing,eyeY,pr,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.arc(eyeSpacing,eyeY,pr,0,Math.PI*2);ctx.fill();
+
+  if(smiling){
+    ctx.strokeStyle='#fff';
+    ctx.lineWidth=1.5;
+    ctx.beginPath();
+    ctx.arc(0,-size*0.3,3,0.1*Math.PI,0.9*Math.PI);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+// ── Loop ──
+function loop(now){
+  const dt=Math.max(0,Math.min((now-last)/1000,0.05));
+  last=now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
